@@ -1,5 +1,6 @@
 services:
   netflix:
+    image: ywkihar/netflix-devsecops:v2
     build:
       context: .
       dockerfile: Dockerfile
