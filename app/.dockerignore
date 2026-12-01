@@ -1,8 +1,11 @@
 node_modules
 dist
 .git
+.gitignore
 .env
 .env.*
+!.env.example
 *.log
-Dockerfile
-.dockerignore
+npm-debug.log*
+.DS_Store
+Thumbs.db
