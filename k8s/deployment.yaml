@@ -16,6 +16,6 @@ spec:
     spec:
       containers:
         - name: netflix
-          image: ywkihar/netflix-devsecops:v2
+          image: ywkihar/netflix-devsecops:v3
           ports:
             - containerPort: 80
