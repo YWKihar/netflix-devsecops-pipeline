@@ -129,12 +129,4 @@ def notifySlack(String color, String title) {
             color: color,
             message: "${title}\n" +
                      "Job: ${env.JOB_NAME}\n" +
-                     "Build: #${env.BUILD_NUMBER}\n" +
-                     "Branch: ${env.BRANCH_NAME ?: 'n/a'}\n" +
-                     "Image: ${env.DOCKER_IMAGE}:${env.IMAGE_TAG}\n" +
-                     "Link: ${env.BUILD_URL}"
-        )
-    } catch (e) {
-        echo "Slack notification failed: ${e.message}"
-    }
-}
+                     "Bui
