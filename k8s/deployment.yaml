@@ -19,3 +19,9 @@ spec:
           image: ywkihar/netflix-devsecops:v3
           ports:
             - containerPort: 80
+          env:
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: API_KEY
