@@ -20,8 +20,8 @@ spec:
           ports:
             - containerPort: 80
           env:
-            - name: API_KEY
+            - name: VITE_APP_TMDB_V3_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: app-secrets
-                  key: API_KEY
+                  name: tmdb-secret
+                  key: VITE_APP_TMDB_V3_API_KEY
