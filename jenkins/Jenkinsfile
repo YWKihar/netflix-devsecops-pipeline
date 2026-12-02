@@ -18,30 +18,21 @@ pipeline {
         K8S_DEPLOYMENT  = 'netflix-app'
         K8S_CONTAINER   = 'netflix'
 
-        TMDB_SECRET = 'tmdb-secret'
-
         SLACK_CHANNEL = '#devsecops-notifications'
     }
 
     stages {
 
-        // 1. Checkout
         stage('Checkout') {
             steps {
-                script {
-                    env.CURRENT_STAGE = env.STAGE_NAME
-                }
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 checkout scm
             }
         }
 
-        // 2. Filesystem Security Scan
         stage('Trivy Filesystem Scan') {
             steps {
-                script {
-                    env.CURRENT_STAGE = env.STAGE_NAME
-                }
-
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 sh '''
                     trivy fs \
                       --scanners vuln,misconfig,secret \
@@ -52,63 +43,16 @@ pipeline {
             }
         }
 
-        // 3. Get API Key from Kubernetes Secret and Build Image
         stage('Docker Build') {
             steps {
-                script {
-                    env.CURRENT_STAGE = env.STAGE_NAME
-                }
-
-                withCredentials([file(
-                    credentialsId: env.K8S_CREDENTIALS,
-                    variable: 'KUBECONFIG_FILE'
-                )]) {
-                    sh '''
-                        set +x
-                        set -e
-
-                        export KUBECONFIG="$KUBECONFIG_FILE"
-
-                        echo "Retrieving TMDB API Key from Kubernetes Secret..."
-
-                        TMDB_API_KEY_B64=$(kubectl get secret ${TMDB_SECRET} \
-                          -n ${K8S_NAMESPACE} \
-                          -o jsonpath='{.data.VITE_APP_TMDB_V3_API_KEY}')
-
-                        if [ -z "$TMDB_API_KEY_B64" ]; then
-                            echo "ERROR: TMDB API Key was not found!"
-                            exit 1
-                        fi
-
-                        TMDB_API_KEY=$(printf '%s' "$TMDB_API_KEY_B64" | base64 -d)
-
-                        unset TMDB_API_KEY_B64
-
-                        if [ -z "$TMDB_API_KEY" ]; then
-                            echo "ERROR: TMDB API Key is empty!"
-                            exit 1
-                        fi
-
-                        echo "TMDB API Key retrieved successfully."
-
-                        docker build \
-                          --build-arg VITE_APP_TMDB_V3_API_KEY="$TMDB_API_KEY" \
-                          -t ${DOCKER_IMAGE}:${IMAGE_TAG} \
-                          -f app/Dockerfile app
-
-                        unset TMDB_API_KEY
-                    '''
-                }
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
+                sh 'docker build -t ${DOCKER_IMAGE}:${IMAGE_TAG} -f app/Dockerfile app'
             }
         }
 
-        // 4. Image Security Scan
         stage('Trivy Image Scan') {
             steps {
-                script {
-                    env.CURRENT_STAGE = env.STAGE_NAME
-                }
-
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 sh '''
                     trivy image \
                       --exit-code 0 \
@@ -118,19 +62,79 @@ pipeline {
             }
         }
 
-        // 5. Push Image to Docker Hub
         stage('Docker Hub Push') {
             steps {
-                script {
-                    env.CURRENT_STAGE = env.STAGE_NAME
-                }
-
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 withCredentials([usernamePassword(
                     credentialsId: env.DOCKER_CREDENTIALS,
                     usernameVariable: 'DOCKER_USER',
                     passwordVariable: 'DOCKER_TOKEN'
                 )]) {
                     sh '''
-                        set +x
+                        echo "$DOCKER_TOKEN" | docker login -u "$DOCKER_USER" --password-stdin
+                        docker push ${DOCKER_IMAGE}:${IMAGE_TAG}
+                        docker logout
+                    '''
+                }
+            }
+        }
 
-                        echo "$DOC
+        stage('Deploy to K3s') {
+            when {
+                expression { env.GIT_BRANCH == 'origin/main' }
+            }
+            steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
+                withCredentials([file(
+                    credentialsId: env.K8S_CREDENTIALS,
+                    variable: 'KUBECONFIG_FILE'
+                )]) {
+                    sh '''
+                        export KUBECONFIG="$KUBECONFIG_FILE"
+
+                        kubectl apply -f k8s/deployment.yaml
+                        kubectl apply -f k8s/service.yaml
+
+                        kubectl set image deployment/${K8S_DEPLOYMENT} \
+                          ${K8S_CONTAINER}=${DOCKER_IMAGE}:${IMAGE_TAG} \
+                          -n ${K8S_NAMESPACE}
+
+                        kubectl rollout status deployment/${K8S_DEPLOYMENT} \
+                          -n ${K8S_NAMESPACE} --timeout=180s
+
+                        kubectl get pods -n ${K8S_NAMESPACE}
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            sh 'docker rmi ${DOCKER_IMAGE}:${IMAGE_TAG} || true'
+        }
+        success {
+            script { notifySlack('good', 'Pipeline SUCCESS') }
+        }
+        failure {
+            script { notifySlack('danger', "Pipeline FAILED at stage: ${env.CURRENT_STAGE}") }
+        }
+    }
+}
+
+def notifySlack(String color, String title) {
+    try {
+        slackSend(
+            channel: env.SLACK_CHANNEL,
+            color: color,
+            message: "${title}\n" +
+                     "Job: ${env.JOB_NAME}\n" +
+                     "Build: #${env.BUILD_NUMBER}\n" +
+                     "Branch: ${env.BRANCH_NAME ?: 'n/a'}\n" +
+                     "Image: ${env.DOCKER_IMAGE}:${env.IMAGE_TAG}\n" +
+                     "Link: ${env.BUILD_URL}"
+        )
+    } catch (e) {
+        echo "Slack notification failed: ${e.message}"
+    }
+}
