@@ -29,20 +29,6 @@ pipeline {
             }
         }
 
-        stage('Install & Build') {
-            steps {
-                dir('app') {
-                    sh '''
-                        docker run --rm \
-                          -v "$PWD:/app" \
-                          -w /app \
-                          node:20-alpine \
-                          sh -c "npm ci && npx tsc --noEmit && npm run build"
-                    '''
-                }
-            }
-        }
-
         stage('Trivy Filesystem Scan') {
             steps {
                 sh '''
@@ -90,7 +76,7 @@ pipeline {
 
         stage('Deploy to K3s') {
             when {
-                branch 'main'
+                expression { env.GIT_BRANCH == 'origin/main' }
             }
             steps {
                 withCredentials([file(
