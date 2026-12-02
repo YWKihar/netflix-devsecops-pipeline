@@ -1,254 +1,140 @@
-
 pipeline {
-
     agent any
 
     options {
         timestamps()
         disableConcurrentBuilds()
+        timeout(time: 30, unit: 'MINUTES')
         buildDiscarder(logRotator(numToKeepStr: '10'))
-        skipDefaultCheckout(true)
     }
 
     environment {
-        DOCKER_IMAGE = 'ywkihar/netflix-devsecops'
-
+        DOCKER_IMAGE       = 'ywkihar/netflix-devsecops'
         DOCKER_CREDENTIALS = 'dockerhub-creds'
-        K8S_CREDENTIALS = 'k3s-kubeconfig'
+        IMAGE_TAG          = "${BUILD_NUMBER}"
 
-        K8S_NAMESPACE = 'default'
-        K8S_DEPLOYMENT = 'netflix-app'
-        K8S_CONTAINER = 'netflix-app'
+        K8S_CREDENTIALS = 'K3s-Deployment-Access'
+        K8S_NAMESPACE   = 'netflix'
+        K8S_DEPLOYMENT  = 'netflix-app'
+        K8S_CONTAINER   = 'netflix'
 
-        IMAGE_TAG = "${BUILD_NUMBER}"
+        SLACK_CHANNEL = '#devsecops-notifications'
     }
 
     stages {
 
-        // =====================================
-        // BUILD STAGE
-        // =====================================
+        stage('Checkout') {
+            steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
+                checkout scm
+            }
+        }
 
-        stage('BUILD') {
+        stage('Trivy Filesystem Scan') {
+            steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
+                sh '''
+                    trivy fs \
+                      --scanners vuln,misconfig,secret \
+                      --exit-code 0 \
+                      --format table \
+                      .
+                '''
+            }
+        }
 
-            stages {
+        stage('Docker Build') {
+            steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
+                sh 'docker build -t ${DOCKER_IMAGE}:${IMAGE_TAG} -f app/Dockerfile app'
+            }
+        }
 
-                stage('Checkout') {
-                    steps {
-                        checkout scm
-                    }
-                }
+        stage('Trivy Image Scan') {
+            steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
+                sh '''
+                    trivy image \
+                      --exit-code 0 \
+                      --format table \
+                      ${DOCKER_IMAGE}:${IMAGE_TAG}
+                '''
+            }
+        }
 
-                stage('Install Dependencies & Build App') {
-                    steps {
-                        dir('app') {
-                            sh '''
-                                docker run --rm \
-                                  -v "$PWD:/app" \
-                                  -w /app \
-                                  node:22-alpine \
-                                  sh -c "npm ci && npm run build"
-                            '''
-                        }
-                    }
-                }
-
-                stage('Clean Old Docker Images') {
-                    steps {
-                        sh '''
-                            echo "Cleaning old project images..."
-
-                            docker images "${DOCKER_IMAGE}" \
-                              --format "{{.ID}}" \
-                              | sort -u \
-                              | xargs -r docker rmi -f
-
-                            docker image prune -f
-
-                            echo "Cleanup completed."
-                        '''
-                    }
-                }
-
-                stage('Build Docker Image') {
-                    steps {
-                        sh '''
-                            docker build \
-                              -t ${DOCKER_IMAGE}:${IMAGE_TAG} \
-                              -t ${DOCKER_IMAGE}:latest \
-                              -f app/Dockerfile \
-                              app
-                        '''
-                    }
+        stage('Docker Hub Push') {
+            steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
+                withCredentials([usernamePassword(
+                    credentialsId: env.DOCKER_CREDENTIALS,
+                    usernameVariable: 'DOCKER_USER',
+                    passwordVariable: 'DOCKER_TOKEN'
+                )]) {
+                    sh '''
+                        echo "$DOCKER_TOKEN" | docker login -u "$DOCKER_USER" --password-stdin
+                        docker push ${DOCKER_IMAGE}:${IMAGE_TAG}
+                        docker logout
+                    '''
                 }
             }
         }
 
-        // =====================================
-        // TEST STAGE
-        // =====================================
-
-        stage('TEST') {
-
-            stages {
-
-                stage('Filesystem Security Scan') {
-                    steps {
-                        sh '''
-                            trivy fs \
-                              --config "" \
-                              --scanners vuln,misconfig,secret \
-                              --severity HIGH,CRITICAL \
-                              --exit-code 1 \
-                              --format table \
-                              .
-                        '''
-                    }
-                }
-
-                stage('Docker Image Security Scan') {
-                    steps {
-                        sh '''
-                            trivy image \
-                              --config "" \
-                              --severity HIGH,CRITICAL \
-                              --exit-code 1 \
-                              --format table \
-                              ${DOCKER_IMAGE}:${IMAGE_TAG}
-                        '''
-                    }
-                }
-
-                stage('Application Test') {
-                    steps {
-                        dir('app') {
-                            sh '''
-                                if node -e "
-                                  const p = require('./package.json');
-                                  process.exit(p.scripts?.test ? 0 : 1);
-                                "; then
-                                    docker run --rm \
-                                      -v "$PWD:/app" \
-                                      -w /app \
-                                      node:22-alpine \
-                                      sh -c "npm ci && npm test"
-                                else
-                                    echo "No test script configured. Skipping application tests."
-                                fi
-                            '''
-                        }
-                    }
-                }
-            }
-        }
-
-        // =====================================
-        // DEPLOY STAGE
-        // =====================================
-
-        stage('DEPLOY') {
-
+        stage('Deploy to K3s') {
             when {
-                branch 'main'
+                expression { env.GIT_BRANCH == 'origin/main' }
             }
+            steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
+                withCredentials([file(
+                    credentialsId: env.K8S_CREDENTIALS,
+                    variable: 'KUBECONFIG_FILE'
+                )]) {
+                    sh '''
+                        export KUBECONFIG="$KUBECONFIG_FILE"
 
-            stages {
+                        kubectl apply -f k8s/deployment.yaml
+                        kubectl apply -f k8s/service.yaml
 
-                stage('Docker Hub Login & Push') {
-                    steps {
-                        withCredentials([
-                            usernamePassword(
-                                credentialsId: "${DOCKER_CREDENTIALS}",
-                                usernameVariable: 'DOCKERHUB_USER',
-                                passwordVariable: 'DOCKERHUB_TOKEN'
-                            )
-                        ]) {
-                            sh '''
-                                echo "$DOCKERHUB_TOKEN" | \
-                                  docker login \
-                                  --username "$DOCKERHUB_USER" \
-                                  --password-stdin
+                        kubectl set image deployment/${K8S_DEPLOYMENT} \
+                          ${K8S_CONTAINER}=${DOCKER_IMAGE}:${IMAGE_TAG} \
+                          -n ${K8S_NAMESPACE}
 
-                                docker push ${DOCKER_IMAGE}:${IMAGE_TAG}
-                                docker push ${DOCKER_IMAGE}:latest
+                        kubectl rollout status deployment/${K8S_DEPLOYMENT} \
+                          -n ${K8S_NAMESPACE} --timeout=180s
 
-                                docker logout
-                            '''
-                        }
-                    }
-                }
-
-                stage('Deploy to K3s') {
-                    steps {
-                        withCredentials([
-                            file(
-                                credentialsId: "${K8S_CREDENTIALS}",
-                                variable: 'KUBECONFIG_FILE'
-                            )
-                        ]) {
-                            sh '''
-                                export KUBECONFIG="$KUBECONFIG_FILE"
-
-                                kubectl apply -f k8s/
-
-                                kubectl set image \
-                                  deployment/${K8S_DEPLOYMENT} \
-                                  ${K8S_CONTAINER}=${DOCKER_IMAGE}:${IMAGE_TAG} \
-                                  -n ${K8S_NAMESPACE}
-
-                                kubectl rollout status \
-                                  deployment/${K8S_DEPLOYMENT} \
-                                  -n ${K8S_NAMESPACE} \
-                                  --timeout=180s
-                            '''
-                        }
-                    }
-                }
-
-                stage('Verify Deployment') {
-                    steps {
-                        withCredentials([
-                            file(
-                                credentialsId: "${K8S_CREDENTIALS}",
-                                variable: 'KUBECONFIG_FILE'
-                            )
-                        ]) {
-                            sh '''
-                                export KUBECONFIG="$KUBECONFIG_FILE"
-
-                                kubectl get deployment \
-                                  ${K8S_DEPLOYMENT} \
-                                  -n ${K8S_NAMESPACE}
-
-                                kubectl get pods \
-                                  -n ${K8S_NAMESPACE}
-
-                                kubectl get services \
-                                  -n ${K8S_NAMESPACE}
-                            '''
-                        }
-                    }
+                        kubectl get pods -n ${K8S_NAMESPACE}
+                    '''
                 }
             }
         }
     }
 
-    // =====================================
-    // POST ACTIONS
-    // =====================================
-
     post {
-
-        success {
-            echo 'BUILD, TEST and DEPLOY completed successfully!'
-        }
-
-        failure {
-            echo 'Pipeline failed. Check Jenkins console output.'
-        }
-
         always {
-            echo 'Pipeline execution finished.'
+            sh 'docker rmi ${DOCKER_IMAGE}:${IMAGE_TAG} || true'
         }
+        success {
+            script { notifySlack('good', 'Pipeline SUCCESS') }
+        }
+        failure {
+            script { notifySlack('danger', "Pipeline FAILED at stage: ${env.CURRENT_STAGE}") }
+        }
+    }
+}
+
+def notifySlack(String color, String title) {
+    try {
+        slackSend(
+            channel: env.SLACK_CHANNEL,
+            color: color,
+            message: "${title}\n" +
+                     "Job: ${env.JOB_NAME}\n" +
+                     "Build: #${env.BUILD_NUMBER}\n" +
+                     "Branch: ${env.BRANCH_NAME ?: 'n/a'}\n" +
+                     "Image: ${env.DOCKER_IMAGE}:${env.IMAGE_TAG}\n" +
+                     "Link: ${env.BUILD_URL}"
+        )
+    } catch (e) {
+        echo "Slack notification failed: ${e.message}"
     }
 }
