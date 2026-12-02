@@ -46,7 +46,18 @@ pipeline {
         stage('Docker Build') {
             steps {
                 script { env.CURRENT_STAGE = env.STAGE_NAME }
-                sh 'docker build -t ${DOCKER_IMAGE}:${IMAGE_TAG} -f app/Dockerfile app'
+                withCredentials([string(
+                    credentialsId: 'tmdb-api-key',
+                    variable: 'TMDB_API_KEY'
+                )]) {
+                    sh '''
+                        set +x
+                        docker build \
+                          --build-arg VITE_APP_TMDB_V3_API_KEY="$TMDB_API_KEY" \
+                          -t ${DOCKER_IMAGE}:${IMAGE_TAG} \
+                          -f app/Dockerfile app
+                    '''
+                }
             }
         }
 
