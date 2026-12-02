@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -22,17 +23,14 @@ pipeline {
     }
 
     stages {
-
         stage('Checkout') {
             steps {
-                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 checkout scm
             }
         }
 
         stage('Trivy Filesystem Scan') {
             steps {
-                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 sh '''
                     trivy fs \
                       --scanners vuln,misconfig,secret \
@@ -45,14 +43,17 @@ pipeline {
 
         stage('Docker Build') {
             steps {
-                script { env.CURRENT_STAGE = env.STAGE_NAME }
-                withCredentials([string(
-                    credentialsId: 'tmdb-api-key',
-                    variable: 'TMDB_API_KEY'
-                )]) {
+                withCredentials([
+                    string(
+                        credentialsId: 'tmdb-api-key',
+                        variable: 'TMDB_API_KEY'
+                    )
+                ]) {
                     sh '''
                         set +x
+
                         docker build \
+                          --build-arg VITE_APP_API_ENDPOINT_URL="https://api.themoviedb.org/3" \
                           --build-arg VITE_APP_TMDB_V3_API_KEY="$TMDB_API_KEY" \
                           -t ${DOCKER_IMAGE}:${IMAGE_TAG} \
                           -f app/Dockerfile app
@@ -63,7 +64,6 @@ pipeline {
 
         stage('Trivy Image Scan') {
             steps {
-                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 sh '''
                     trivy image \
                       --exit-code 0 \
@@ -75,15 +75,22 @@ pipeline {
 
         stage('Docker Hub Push') {
             steps {
-                script { env.CURRENT_STAGE = env.STAGE_NAME }
-                withCredentials([usernamePassword(
-                    credentialsId: env.DOCKER_CREDENTIALS,
-                    usernameVariable: 'DOCKER_USER',
-                    passwordVariable: 'DOCKER_TOKEN'
-                )]) {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: env.DOCKER_CREDENTIALS,
+                        usernameVariable: 'DOCKER_USER',
+                        passwordVariable: 'DOCKER_TOKEN'
+                    )
+                ]) {
                     sh '''
-                        echo "$DOCKER_TOKEN" | docker login -u "$DOCKER_USER" --password-stdin
+                        set +x
+
+                        echo "$DOCKER_TOKEN" | docker login \
+                          -u "$DOCKER_USER" \
+                          --password-stdin
+
                         docker push ${DOCKER_IMAGE}:${IMAGE_TAG}
+
                         docker logout
                     '''
                 }
@@ -92,14 +99,16 @@ pipeline {
 
         stage('Deploy to K3s') {
             when {
-                expression { env.GIT_BRANCH == 'origin/main' }
+                branch 'main'
             }
+
             steps {
-                script { env.CURRENT_STAGE = env.STAGE_NAME }
-                withCredentials([file(
-                    credentialsId: env.K8S_CREDENTIALS,
-                    variable: 'KUBECONFIG_FILE'
-                )]) {
+                withCredentials([
+                    file(
+                        credentialsId: env.K8S_CREDENTIALS,
+                        variable: 'KUBECONFIG_FILE'
+                    )
+                ]) {
                     sh '''
                         export KUBECONFIG="$KUBECONFIG_FILE"
 
@@ -111,7 +120,8 @@ pipeline {
                           -n ${K8S_NAMESPACE}
 
                         kubectl rollout status deployment/${K8S_DEPLOYMENT} \
-                          -n ${K8S_NAMESPACE} --timeout=180s
+                          -n ${K8S_NAMESPACE} \
+                          --timeout=180s
 
                         kubectl get pods -n ${K8S_NAMESPACE}
                     '''
@@ -124,28 +134,34 @@ pipeline {
         always {
             sh 'docker rmi ${DOCKER_IMAGE}:${IMAGE_TAG} || true'
         }
-        success {
-            script { notifySlack('good', 'Pipeline SUCCESS') }
-        }
-        failure {
-            script { notifySlack('danger', "Pipeline FAILED at stage: ${env.CURRENT_STAGE}") }
-        }
-    }
-}
 
-def notifySlack(String color, String title) {
-    try {
-        slackSend(
-            channel: env.SLACK_CHANNEL,
-            color: color,
-            message: "${title}\n" +
-                     "Job: ${env.JOB_NAME}\n" +
-                     "Build: #${env.BUILD_NUMBER}\n" +
-                     "Branch: ${env.BRANCH_NAME ?: 'n/a'}\n" +
-                     "Image: ${env.DOCKER_IMAGE}:${env.IMAGE_TAG}\n" +
-                     "Link: ${env.BUILD_URL}"
-        )
-    } catch (e) {
-        echo "Slack notification failed: ${e.message}"
+        success {
+            slackSend(
+                channel: "${SLACK_CHANNEL}",
+                color: 'good',
+                message: """
+                    Pipeline SUCCESS
+                    Job: ${JOB_NAME}
+                    Build: #${BUILD_NUMBER}
+                    Branch: ${BRANCH_NAME}
+                    Image: ${DOCKER_IMAGE}:${IMAGE_TAG}
+                    Link: ${BUILD_URL}
+                """
+            )
+        }
+
+        failure {
+            slackSend(
+                channel: "${SLACK_CHANNEL}",
+                color: 'danger',
+                message: """
+                    Pipeline FAILED
+                    Job: ${JOB_NAME}
+                    Build: #${BUILD_NUMBER}
+                    Branch: ${BRANCH_NAME}
+                    Link: ${BUILD_URL}
+                """
+            )
+        }
     }
 }
