@@ -5,104 +5,65 @@ pipeline {
     options {
         timestamps()
         disableConcurrentBuilds()
-        timeout(time: 30, unit: 'MINUTES')
-        buildDiscarder(logRotator(numToKeepStr: '10'))
     }
 
     environment {
-        DOCKER_IMAGE = 'ywkihar/netflix-devsecops'
-        IMAGE_TAG = "${BUILD_NUMBER}"
-
-        K8S_NAMESPACE = 'netflix'
-        K8S_DEPLOYMENT = 'netflix-app'
-        K8S_CONTAINER = 'netflix'
-
-        SLACK_CHANNEL = '#devsecops-notifications'
+        IMAGE = 'ywkihar/netflix-devsecops'
+        TAG = "${BUILD_NUMBER}"
+        NAMESPACE = 'netflix'
     }
 
     stages {
 
         stage('Checkout') {
             steps {
-                echo 'Downloading source code...'
                 checkout scm
             }
         }
 
-        stage('Trivy Filesystem Scan') {
+        stage('Filesystem Scan') {
             steps {
-                echo 'Scanning project files...'
-
-                sh '''
-                    trivy fs \
-                      --scanners vuln,misconfig,secret \
-                      --exit-code 0 \
-                      --format table \
-                      .
-                '''
+                sh 'trivy fs --exit-code 0 .'
             }
         }
 
-        stage('Docker Build') {
+        stage('Build Docker Image') {
             steps {
-                echo 'Building Docker image...'
-
                 withCredentials([
-                    string(
-                        credentialsId: 'tmdb-api-key',
-                        variable: 'TMDB_API_KEY'
-                    ),
-                    string(
-                        credentialsId: 'tmdb-api-endpoint',
-                        variable: 'TMDB_API_ENDPOINT'
-                    )
+                    string(credentialsId: 'tmdb-api-key', variable: 'TMDB_API_KEY'),
+                    string(credentialsId: 'tmdb-api-endpoint', variable: 'TMDB_API_ENDPOINT')
                 ]) {
                     sh '''
-                        set +x
-
                         docker build \
                           --build-arg VITE_APP_API_ENDPOINT_URL="$TMDB_API_ENDPOINT" \
                           --build-arg VITE_APP_TMDB_V3_API_KEY="$TMDB_API_KEY" \
-                          -t ${DOCKER_IMAGE}:${IMAGE_TAG} \
+                          -t $IMAGE:$TAG \
                           -f app/Dockerfile app
                     '''
                 }
             }
         }
 
-        stage('Trivy Image Scan') {
+        stage('Image Scan') {
             steps {
-                echo 'Scanning Docker image...'
-
-                sh '''
-                    trivy image \
-                      --exit-code 0 \
-                      --format table \
-                      ${DOCKER_IMAGE}:${IMAGE_TAG}
-                '''
+                sh 'trivy image --exit-code 0 $IMAGE:$TAG'
             }
         }
 
-        stage('Docker Hub Push') {
+        stage('Push to Docker Hub') {
             steps {
-                echo 'Pushing image to Docker Hub...'
-
                 withCredentials([
                     usernamePassword(
                         credentialsId: 'dockerhub-creds',
                         usernameVariable: 'DOCKER_USER',
-                        passwordVariable: 'DOCKER_TOKEN'
+                        passwordVariable: 'DOCKER_PASSWORD'
                     )
                 ]) {
                     sh '''
-                        set +x
+                        echo "$DOCKER_PASSWORD" | docker login \
+                          -u "$DOCKER_USER" --password-stdin
 
-                        echo "$DOCKER_TOKEN" | docker login \
-                          -u "$DOCKER_USER" \
-                          --password-stdin
-
-                        docker push ${DOCKER_IMAGE}:${IMAGE_TAG}
-
+                        docker push $IMAGE:$TAG
                         docker logout
                     '''
                 }
@@ -111,8 +72,6 @@ pipeline {
 
         stage('Deploy to K3s') {
             steps {
-                echo 'Deploying application to Kubernetes...'
-
                 withCredentials([
                     file(
                         credentialsId: 'K3s-Deployment-Access',
@@ -122,24 +81,20 @@ pipeline {
                     sh '''
                         export KUBECONFIG="$KUBECONFIG_FILE"
 
-                        kubectl create namespace ${K8S_NAMESPACE} \
+                        kubectl create namespace $NAMESPACE \
                           --dry-run=client -o yaml | kubectl apply -f -
 
                         kubectl apply -f k8s/deployment.yaml
                         kubectl apply -f k8s/service.yaml
 
-                        kubectl set image \
-                          deployment/${K8S_DEPLOYMENT} \
-                          ${K8S_CONTAINER}=${DOCKER_IMAGE}:${IMAGE_TAG} \
-                          -n ${K8S_NAMESPACE}
+                        kubectl set image deployment/netflix-app \
+                          netflix=$IMAGE:$TAG \
+                          -n $NAMESPACE
 
-                        kubectl rollout status \
-                          deployment/${K8S_DEPLOYMENT} \
-                          -n ${K8S_NAMESPACE} \
-                          --timeout=180s
+                        kubectl rollout status deployment/netflix-app \
+                          -n $NAMESPACE --timeout=180s
 
-                        kubectl get pods -n ${K8S_NAMESPACE}
-                        kubectl get services -n ${K8S_NAMESPACE}
+                        kubectl get pods -n $NAMESPACE
                     '''
                 }
             }
@@ -147,64 +102,26 @@ pipeline {
     }
 
     post {
-
         success {
-            echo 'Pipeline completed successfully!'
-
-            script {
-                try {
-                    slackSend(
-                        channel: env.SLACK_CHANNEL,
-                        tokenCredentialId: 'slack-token',
-                        color: 'good',
-                        message: """
-:white_check_mark: NETFLIX PIPELINE SUCCESS
-
-Job: ${env.JOB_NAME}
-Build: #${env.BUILD_NUMBER}
-Image: ${env.DOCKER_IMAGE}:${env.IMAGE_TAG}
-
-Application deployed successfully.
-Build URL: ${env.BUILD_URL}
-"""
-                    )
-                } catch (error) {
-                    echo "Slack notification failed: ${error.message}"
-                }
-            }
+            slackSend(
+                channel: '#devsecops-notifications',
+                tokenCredentialId: 'slack-token',
+                color: 'good',
+                message: "Netflix Pipeline SUCCESS - Build #${BUILD_NUMBER} - ${BUILD_URL}"
+            )
         }
 
         failure {
-            echo 'Pipeline failed!'
-
-            script {
-                try {
-                    slackSend(
-                        channel: env.SLACK_CHANNEL,
-                        tokenCredentialId: 'slack-token',
-                        color: 'danger',
-                        message: """
-:x: NETFLIX PIPELINE FAILED
-
-Job: ${env.JOB_NAME}
-Build: #${env.BUILD_NUMBER}
-
-Please check Jenkins Console Output.
-Build URL: ${env.BUILD_URL}
-"""
-                    )
-                } catch (error) {
-                    echo "Slack notification failed: ${error.message}"
-                }
-            }
+            slackSend(
+                channel: '#devsecops-notifications',
+                tokenCredentialId: 'slack-token',
+                color: 'danger',
+                message: "Netflix Pipeline FAILED - Build #${BUILD_NUMBER} - ${BUILD_URL}"
+            )
         }
 
         always {
-            echo 'Pipeline execution finished.'
-
-            sh '''
-                docker rmi ${DOCKER_IMAGE}:${IMAGE_TAG} || true
-            '''
+            sh 'docker rmi $IMAGE:$TAG || true'
         }
     }
 }
