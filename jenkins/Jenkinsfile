@@ -5,52 +5,92 @@ pipeline {
     options {
         timestamps()
         disableConcurrentBuilds()
+        timeout(time: 40, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
     }
 
     environment {
         IMAGE = 'ywkihar/netflix-devsecops'
         TAG = "${BUILD_NUMBER}"
+
         NAMESPACE = 'netflix'
+        DEPLOYMENT = 'netflix-app'
+        CONTAINER = 'netflix'
+
+        SLACK_CHANNEL = '#devsecops-notifications'
     }
 
     stages {
 
-        stage('Checkout') {
+        stage('1. Checkout') {
             steps {
+                echo 'Getting application source code...'
                 checkout scm
             }
         }
 
-        stage('Filesystem Scan') {
+        stage('2. Check Tools') {
             steps {
-                sh 'trivy fs --exit-code 0 .'
+                sh '''
+                    set -e
+
+                    docker --version
+                    kubectl version --client
+                    trivy --version
+                '''
             }
         }
 
-        stage('Build Docker Image') {
+        stage('3. Filesystem Security Scan') {
+            steps {
+                sh '''
+                    trivy fs \
+                      --scanners vuln,misconfig,secret \
+                      --exit-code 0 \
+                      --format table \
+                      .
+                '''
+            }
+        }
+
+        stage('4. Build Docker Image') {
             steps {
                 withCredentials([
-                    string(credentialsId: 'tmdb-api-key', variable: 'TMDB_API_KEY'),
-                    string(credentialsId: 'tmdb-api-endpoint', variable: 'TMDB_API_ENDPOINT')
+                    string(
+                        credentialsId: 'tmdb-api-key',
+                        variable: 'TMDB_API_KEY'
+                    ),
+                    string(
+                        credentialsId: 'tmdb-api-endpoint',
+                        variable: 'TMDB_API_ENDPOINT'
+                    )
                 ]) {
                     sh '''
+                        set -e
+                        set +x
+
                         docker build \
                           --build-arg VITE_APP_API_ENDPOINT_URL="$TMDB_API_ENDPOINT" \
                           --build-arg VITE_APP_TMDB_V3_API_KEY="$TMDB_API_KEY" \
-                          -t $IMAGE:$TAG \
+                          -t "$IMAGE:$TAG" \
                           -f app/Dockerfile app
                     '''
                 }
             }
         }
 
-        stage('Image Scan') {
+        stage('5. Docker Image Security Scan') {
             steps {
-                sh 'trivy image --exit-code 0 $IMAGE:$TAG'
+                sh '''
+                    trivy image \
+                      --exit-code 0 \
+                      --format table \
+                      "$IMAGE:$TAG"
+                '''
             }
         }
 
-        stage('Push to Docker Hub') {
+        stage('6. Push Image to Docker Hub') {
             steps {
                 withCredentials([
                     usernamePassword(
@@ -60,17 +100,22 @@ pipeline {
                     )
                 ]) {
                     sh '''
-                        echo "$DOCKER_PASSWORD" | docker login \
-                          -u "$DOCKER_USER" --password-stdin
+                        set -e
+                        set +x
 
-                        docker push $IMAGE:$TAG
+                        echo "$DOCKER_PASSWORD" | docker login \
+                          --username "$DOCKER_USER" \
+                          --password-stdin
+
+                        docker push "$IMAGE:$TAG"
+
                         docker logout
                     '''
                 }
             }
         }
 
-        stage('Deploy to K3s') {
+        stage('7. Deploy to K3s') {
             steps {
                 withCredentials([
                     file(
@@ -79,22 +124,44 @@ pipeline {
                     )
                 ]) {
                     sh '''
+                        set -e
+
                         export KUBECONFIG="$KUBECONFIG_FILE"
 
-                        kubectl create namespace $NAMESPACE \
-                          --dry-run=client -o yaml | kubectl apply -f -
+                        echo "Checking Kubernetes connection..."
+                        kubectl get nodes
 
-                        kubectl apply -f k8s/deployment.yaml
-                        kubectl apply -f k8s/service.yaml
+                        echo "Checking deployment..."
+                        kubectl get deployment "$DEPLOYMENT" \
+                          -n "$NAMESPACE"
 
-                        kubectl set image deployment/netflix-app \
-                          netflix=$IMAGE:$TAG \
-                          -n $NAMESPACE
+                        echo "Updating application image..."
+                        kubectl set image \
+                          deployment/"$DEPLOYMENT" \
+                          "$CONTAINER=$IMAGE:$TAG" \
+                          -n "$NAMESPACE"
 
-                        kubectl rollout status deployment/netflix-app \
-                          -n $NAMESPACE --timeout=180s
+                        echo "Waiting for deployment..."
+                        if ! kubectl rollout status \
+                          deployment/"$DEPLOYMENT" \
+                          -n "$NAMESPACE" \
+                          --timeout=240s; then
 
-                        kubectl get pods -n $NAMESPACE
+                            echo "Deployment failed. Rolling back..."
+                            kubectl rollout undo \
+                              deployment/"$DEPLOYMENT" \
+                              -n "$NAMESPACE" || true
+
+                            exit 1
+                        fi
+
+                        echo "Checking running pods..."
+                        kubectl get pods -n "$NAMESPACE"
+
+                        echo "Checking services..."
+                        kubectl get services -n "$NAMESPACE"
+
+                        echo "Production deployment completed."
                     '''
                 }
             }
@@ -102,26 +169,64 @@ pipeline {
     }
 
     post {
+
         success {
-            slackSend(
-                channel: '#devsecops-notifications',
-                tokenCredentialId: 'slack-token',
-                color: 'good',
-                message: "Netflix Pipeline SUCCESS - Build #${BUILD_NUMBER} - ${BUILD_URL}"
-            )
+            echo 'Production deployment completed successfully.'
+
+            script {
+                try {
+                    slackSend(
+                        channel: env.SLACK_CHANNEL,
+                        tokenCredentialId: 'slack-token',
+                        color: 'good',
+                        message: """
+:white_check_mark: NETFLIX PRODUCTION DEPLOYED
+
+Build: #${env.BUILD_NUMBER}
+Image: ${env.IMAGE}:${env.TAG}
+Namespace: ${env.NAMESPACE}
+
+Deployment: SUCCESS
+${env.BUILD_URL}
+"""
+                    )
+                } catch (error) {
+                    echo "Slack notification error: ${error.message}"
+                }
+            }
         }
 
         failure {
-            slackSend(
-                channel: '#devsecops-notifications',
-                tokenCredentialId: 'slack-token',
-                color: 'danger',
-                message: "Netflix Pipeline FAILED - Build #${BUILD_NUMBER} - ${BUILD_URL}"
-            )
+            echo 'Pipeline failed. Check the failed stage.'
+
+            script {
+                try {
+                    slackSend(
+                        channel: env.SLACK_CHANNEL,
+                        tokenCredentialId: 'slack-token',
+                        color: 'danger',
+                        message: """
+:red_circle: NETFLIX PIPELINE FAILED
+
+Build: #${env.BUILD_NUMBER}
+Image: ${env.IMAGE}:${env.TAG}
+
+Check Jenkins Console Output:
+${env.BUILD_URL}
+"""
+                    )
+                } catch (error) {
+                    echo "Slack notification error: ${error.message}"
+                }
+            }
         }
 
         always {
-            sh 'docker rmi $IMAGE:$TAG || true'
+            echo 'Cleaning local Docker image...'
+
+            sh '''
+                docker rmi "$IMAGE:$TAG" || true
+            '''
         }
     }
 }
