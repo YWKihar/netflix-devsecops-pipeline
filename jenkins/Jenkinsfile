@@ -25,12 +25,14 @@ pipeline {
 
         stage('Checkout') {
             steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 checkout scm
             }
         }
 
         stage('Trivy Filesystem Scan') {
             steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 sh '''
                     trivy fs \
                       --scanners vuln,misconfig,secret \
@@ -43,12 +45,14 @@ pipeline {
 
         stage('Docker Build') {
             steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 sh 'docker build -t ${DOCKER_IMAGE}:${IMAGE_TAG} -f app/Dockerfile app'
             }
         }
 
         stage('Trivy Image Scan') {
             steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 sh '''
                     trivy image \
                       --exit-code 0 \
@@ -60,6 +64,7 @@ pipeline {
 
         stage('Docker Hub Push') {
             steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 withCredentials([usernamePassword(
                     credentialsId: env.DOCKER_CREDENTIALS,
                     usernameVariable: 'DOCKER_USER',
@@ -79,6 +84,7 @@ pipeline {
                 expression { env.GIT_BRANCH == 'origin/main' }
             }
             steps {
+                script { env.CURRENT_STAGE = env.STAGE_NAME }
                 withCredentials([file(
                     credentialsId: env.K8S_CREDENTIALS,
                     variable: 'KUBECONFIG_FILE'
@@ -86,7 +92,6 @@ pipeline {
                     sh '''
                         export KUBECONFIG="$KUBECONFIG_FILE"
 
-                        kubectl apply -f k8s/namespace.yaml
                         kubectl apply -f k8s/deployment.yaml
                         kubectl apply -f k8s/service.yaml
 
@@ -112,7 +117,7 @@ pipeline {
             script { notifySlack('good', 'Pipeline SUCCESS') }
         }
         failure {
-            script { notifySlack('danger', 'Pipeline FAILED') }
+            script { notifySlack('danger', "Pipeline FAILED at stage: ${env.CURRENT_STAGE}") }
         }
     }
 }
