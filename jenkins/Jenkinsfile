@@ -10,27 +10,29 @@ pipeline {
     }
 
     environment {
-        DOCKER_IMAGE       = 'ywkihar/netflix-devsecops'
-        DOCKER_CREDENTIALS = 'dockerhub-creds'
-        IMAGE_TAG          = "${BUILD_NUMBER}"
+        DOCKER_IMAGE = 'ywkihar/netflix-devsecops'
+        IMAGE_TAG = "${BUILD_NUMBER}"
 
-        K8S_CREDENTIALS = 'K3s-Deployment-Access'
-        K8S_NAMESPACE   = 'netflix'
-        K8S_DEPLOYMENT  = 'netflix-app'
-        K8S_CONTAINER   = 'netflix'
+        K8S_NAMESPACE = 'netflix'
+        K8S_DEPLOYMENT = 'netflix-app'
+        K8S_CONTAINER = 'netflix'
 
         SLACK_CHANNEL = '#devsecops-notifications'
     }
 
     stages {
+
         stage('Checkout') {
             steps {
+                echo 'Downloading source code...'
                 checkout scm
             }
         }
 
         stage('Trivy Filesystem Scan') {
             steps {
+                echo 'Scanning project files...'
+
                 sh '''
                     trivy fs \
                       --scanners vuln,misconfig,secret \
@@ -43,17 +45,23 @@ pipeline {
 
         stage('Docker Build') {
             steps {
+                echo 'Building Docker image...'
+
                 withCredentials([
                     string(
                         credentialsId: 'tmdb-api-key',
                         variable: 'TMDB_API_KEY'
+                    ),
+                    string(
+                        credentialsId: 'tmdb-api-endpoint',
+                        variable: 'TMDB_API_ENDPOINT'
                     )
                 ]) {
                     sh '''
                         set +x
 
                         docker build \
-                          --build-arg VITE_APP_API_ENDPOINT_URL="https://api.themoviedb.org/3" \
+                          --build-arg VITE_APP_API_ENDPOINT_URL="$TMDB_API_ENDPOINT" \
                           --build-arg VITE_APP_TMDB_V3_API_KEY="$TMDB_API_KEY" \
                           -t ${DOCKER_IMAGE}:${IMAGE_TAG} \
                           -f app/Dockerfile app
@@ -64,6 +72,8 @@ pipeline {
 
         stage('Trivy Image Scan') {
             steps {
+                echo 'Scanning Docker image...'
+
                 sh '''
                     trivy image \
                       --exit-code 0 \
@@ -75,9 +85,11 @@ pipeline {
 
         stage('Docker Hub Push') {
             steps {
+                echo 'Pushing image to Docker Hub...'
+
                 withCredentials([
                     usernamePassword(
-                        credentialsId: env.DOCKER_CREDENTIALS,
+                        credentialsId: 'dockerhub-creds',
                         usernameVariable: 'DOCKER_USER',
                         passwordVariable: 'DOCKER_TOKEN'
                     )
@@ -98,32 +110,36 @@ pipeline {
         }
 
         stage('Deploy to K3s') {
-            when {
-                branch 'main'
-            }
-
             steps {
+                echo 'Deploying application to Kubernetes...'
+
                 withCredentials([
                     file(
-                        credentialsId: env.K8S_CREDENTIALS,
+                        credentialsId: 'K3s-Deployment-Access',
                         variable: 'KUBECONFIG_FILE'
                     )
                 ]) {
                     sh '''
                         export KUBECONFIG="$KUBECONFIG_FILE"
 
+                        kubectl create namespace ${K8S_NAMESPACE} \
+                          --dry-run=client -o yaml | kubectl apply -f -
+
                         kubectl apply -f k8s/deployment.yaml
                         kubectl apply -f k8s/service.yaml
 
-                        kubectl set image deployment/${K8S_DEPLOYMENT} \
+                        kubectl set image \
+                          deployment/${K8S_DEPLOYMENT} \
                           ${K8S_CONTAINER}=${DOCKER_IMAGE}:${IMAGE_TAG} \
                           -n ${K8S_NAMESPACE}
 
-                        kubectl rollout status deployment/${K8S_DEPLOYMENT} \
+                        kubectl rollout status \
+                          deployment/${K8S_DEPLOYMENT} \
                           -n ${K8S_NAMESPACE} \
                           --timeout=180s
 
                         kubectl get pods -n ${K8S_NAMESPACE}
+                        kubectl get services -n ${K8S_NAMESPACE}
                     '''
                 }
             }
@@ -131,37 +147,64 @@ pipeline {
     }
 
     post {
-        always {
-            sh 'docker rmi ${DOCKER_IMAGE}:${IMAGE_TAG} || true'
-        }
 
         success {
-            slackSend(
-                channel: "${SLACK_CHANNEL}",
-                color: 'good',
-                message: """
-                    Pipeline SUCCESS
-                    Job: ${JOB_NAME}
-                    Build: #${BUILD_NUMBER}
-                    Branch: ${BRANCH_NAME}
-                    Image: ${DOCKER_IMAGE}:${IMAGE_TAG}
-                    Link: ${BUILD_URL}
-                """
-            )
+            echo 'Pipeline completed successfully!'
+
+            script {
+                try {
+                    slackSend(
+                        channel: env.SLACK_CHANNEL,
+                        tokenCredentialId: 'slack-token',
+                        color: 'good',
+                        message: """
+:white_check_mark: NETFLIX PIPELINE SUCCESS
+
+Job: ${env.JOB_NAME}
+Build: #${env.BUILD_NUMBER}
+Image: ${env.DOCKER_IMAGE}:${env.IMAGE_TAG}
+
+Application deployed successfully.
+Build URL: ${env.BUILD_URL}
+"""
+                    )
+                } catch (error) {
+                    echo "Slack notification failed: ${error.message}"
+                }
+            }
         }
 
         failure {
-            slackSend(
-                channel: "${SLACK_CHANNEL}",
-                color: 'danger',
-                message: """
-                    Pipeline FAILED
-                    Job: ${JOB_NAME}
-                    Build: #${BUILD_NUMBER}
-                    Branch: ${BRANCH_NAME}
-                    Link: ${BUILD_URL}
-                """
-            )
+            echo 'Pipeline failed!'
+
+            script {
+                try {
+                    slackSend(
+                        channel: env.SLACK_CHANNEL,
+                        tokenCredentialId: 'slack-token',
+                        color: 'danger',
+                        message: """
+:x: NETFLIX PIPELINE FAILED
+
+Job: ${env.JOB_NAME}
+Build: #${env.BUILD_NUMBER}
+
+Please check Jenkins Console Output.
+Build URL: ${env.BUILD_URL}
+"""
+                    )
+                } catch (error) {
+                    echo "Slack notification failed: ${error.message}"
+                }
+            }
+        }
+
+        always {
+            echo 'Pipeline execution finished.'
+
+            sh '''
+                docker rmi ${DOCKER_IMAGE}:${IMAGE_TAG} || true
+            '''
         }
     }
 }
