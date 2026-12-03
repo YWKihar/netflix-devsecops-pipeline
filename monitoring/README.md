@@ -75,7 +75,7 @@ Defined in `monitoring/prometheus/alerts.yml` and evaluated every `15s`.
 ### Prometheus Targets (`6/6 UP`)
 ![Prometheus Targets](screenshots/prometheus-targets.png)
 
-### Grafana Kubernetes Cluster Dashboard (`ID: 13332`)
+### Grafana Infrastructure Dashboard — Node Exporter Full (`ID: 1860`)
 ![Grafana Dashboard](screenshots/grafana-dashboard.png)
 
 ## 7. Fixes Made While Stabilizing the Stack
