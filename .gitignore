@@ -37,3 +37,11 @@ kubeconfig
 .DS_Store
 Thumbs.db
 .idea/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+*.tfvars
+*.pem
+*.key
