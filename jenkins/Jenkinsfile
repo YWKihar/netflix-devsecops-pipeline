@@ -44,23 +44,26 @@ pipeline {
         }
 
         stage('Docker Build') {
-            steps {
-                script { env.CURRENT_STAGE = env.STAGE_NAME }
-                sh 'docker build -t ${DOCKER_IMAGE}:${IMAGE_TAG} -f app/Dockerfile app'
-            }
+    steps {
+        withCredentials([
+            string(
+                credentialsId: 'VITE_API_ENDPOINT',
+                variable: 'API_ENDPOINT'
+            ),
+            string(
+                credentialsId: 'TMDB_API_KEY',
+                variable: 'TMDB_KEY'
+            )
+        ]) {
+            sh '''
+                docker build \
+                    --build-arg VITE_APP_API_ENDPOINT_URL="$API_ENDPOINT" \
+                    --build-arg VITE_APP_TMDB_V3_API_KEY="$TMDB_KEY" \
+                    -t netflix-app:latest .
+            '''
         }
-
-        stage('Trivy Image Scan') {
-            steps {
-                script { env.CURRENT_STAGE = env.STAGE_NAME }
-                sh '''
-                    trivy image \
-                      --exit-code 0 \
-                      --format table \
-                      ${DOCKER_IMAGE}:${IMAGE_TAG}
-                '''
-            }
-        }
+    }
+}
 
         stage('Docker Hub Push') {
             steps {
