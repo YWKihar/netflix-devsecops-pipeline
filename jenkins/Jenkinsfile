@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -48,7 +49,7 @@ pipeline {
                 script { env.CURRENT_STAGE = env.STAGE_NAME }
                 withCredentials([
                     string(credentialsId: 'VITE_API_ENDPOINT', variable: 'API_ENDPOINT'),
-                    string(credentialsId: 'TMDB_API_KEY', variable: 'TMDB_KEY')
+                    string(credentialsId: 'TMDB_API_KEY',      variable: 'TMDB_KEY')
                 ]) {
                     sh '''
                         docker build \
@@ -60,7 +61,6 @@ pipeline {
                 }
             }
         }
-
 
         stage('Docker Hub Push') {
             steps {
@@ -101,7 +101,6 @@ pipeline {
 
                         kubectl rollout status deployment/${K8S_DEPLOYMENT} \
                           -n ${K8S_NAMESPACE} --timeout=180s
-
                         kubectl get pods -n ${K8S_NAMESPACE}
                     '''
                 }
@@ -129,8 +128,8 @@ def notifySlack(String color, String title) {
             color: color,
             message: "${title}\n" +
                      "Job: ${env.JOB_NAME}\n" +
-                     "Build: #${env.BUILD_NUMBER}\n" +
-                     "Branch: ${env.BRANCH_NAME ?: 'n/a'}\n" +
+                     "Build:
+                     "Branch: ${env.BRANCH_NAME ?: env.GIT_BRANCH ?: 'n/a'}\n" +
                      "Image: ${env.DOCKER_IMAGE}:${env.IMAGE_TAG}\n" +
                      "Link: ${env.BUILD_URL}"
         )
