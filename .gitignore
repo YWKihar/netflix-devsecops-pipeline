@@ -45,3 +45,10 @@ tfplan
 *.tfvars
 *.pem
 *.key
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.pem
+*.key
